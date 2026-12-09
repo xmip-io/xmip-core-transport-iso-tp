@@ -12,6 +12,7 @@
 //! the capability's [`transport::standing::Standing`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use can_bus::loopback::Session;
 use transport::ArrivalIdentity;
@@ -29,18 +30,23 @@ impl IsoTpTransport {
     /// every round stands up its own.
     #[must_use]
     pub fn loopback() -> Self {
-        let idle = can_bus::simulated("loopback");
-        Self::new(Arc::clone(&idle), idle, TESTER_ID).timing_out_after(LOOPBACK_TIMEOUT)
+        Self::idle(TESTER_ID)
+    }
+
+    /// A node at `id` alone on a simulated bus, the loopback timeout on it:
+    /// what a loopback instance holds while every round stands up its own
+    /// pair, here and in the protocols riding on ISO-TP.
+    #[must_use]
+    pub fn idle(id: u32) -> Self {
+        Self::on_node(can_bus::simulated("loopback"), id).timing_out_after(LOOPBACK_TIMEOUT)
     }
 
     /// The tester's end of the session at `address`.
     fn tester(&self, address: &str) -> Result<Self> {
         let session = self.standing.session(address)?;
-        Ok(
-            Self::new(Arc::clone(&session.near), session.near, TESTER_ID)
-                .paced(self.pacing)
-                .timing_out_after(self.timeout),
-        )
+        Ok(Self::on_node(session.near, TESTER_ID)
+            .paced(self.pacing)
+            .timing_out_after(self.timeout))
     }
 }
 
@@ -61,7 +67,7 @@ impl Loopback for IsoTpTransport {
     /// address is forgotten once the message is taken.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let session = Session::fresh();
-        let ecu = Self::new(Arc::clone(&session.far), Arc::clone(&session.far), ECU_ID)
+        let ecu = Self::on_node(Arc::clone(&session.far), ECU_ID)
             .paced(self.pacing)
             .timing_out_after(self.timeout);
         let address = self.standing.stand("isotp", session);
@@ -74,10 +80,24 @@ impl Loopback for IsoTpTransport {
 
     /// No socket to poke. A flow-control frame is what no session opens
     /// with, so an ECU whose tester was refused reads it and is judged now
-    /// rather than at its deadline.
+    /// rather than at its deadline. A poke that fails changes nothing: the
+    /// ECU is then judged at its deadline, as it would be without one.
     fn unblock(&self, address: &str) {
         if let Ok(tester) = self.tester(address) {
             drop(tester.transmit_flow(FlowStatus::Continue));
         }
     }
+}
+
+/// Two ends on one fresh simulated bus, on this thread: the near node at
+/// `near_id`, the far one at `far_id`, each waiting `timeout`. What one
+/// sends sits on the bus until the other reads it, so a test of a protocol
+/// riding on ISO-TP asks and answers in turn with no second thread.
+#[must_use]
+pub fn pair(near_id: u32, far_id: u32, timeout: Duration) -> (IsoTpTransport, IsoTpTransport) {
+    let Session { near, far } = Session::fresh();
+    (
+        IsoTpTransport::on_node(near, near_id).timing_out_after(timeout),
+        IsoTpTransport::on_node(far, far_id).timing_out_after(timeout),
+    )
 }

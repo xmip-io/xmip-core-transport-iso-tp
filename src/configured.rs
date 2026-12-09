@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use can_bus::Bus;
 use transport::Configured;
-use transport::error::Result;
-use xcore::settings::Settings;
+use transport::error::{Result, protocol_error};
+use xcore::settings::{Read, Settings};
 
 use crate::{IsoTpTransport, Pacing, declaration};
 
@@ -19,31 +19,39 @@ impl Configured for IsoTpTransport {
         Some(&mut self.timeout)
     }
 
-    fn configured(address: &str, settings: &xcore::settings::Read) -> Result<Self> {
-        let bus = can_bus::open_bus(address)?;
-        Ok(Self::on(bus, settings))
+    fn configured(address: &str, settings: &Read) -> Result<Self> {
+        Self::on(can_bus::open_bus(address)?, settings)
     }
 }
 
 impl IsoTpTransport {
     /// This end on `bus`, both directions on the one node, as the settings
     /// read say.
-    pub(crate) fn on(bus: Arc<dyn Bus>, settings: &xcore::settings::Read) -> Self {
-        // The declaration holds every integer within its range.
-        let byte = |name| {
-            settings
-                .optional_integer(name)
-                .map(|n| u8::try_from(n).unwrap_or(0))
+    ///
+    /// # Errors
+    /// A setting outside the range its declaration holds it to.
+    pub(crate) fn on(bus: Arc<dyn Bus>, settings: &Read) -> Result<Self> {
+        let byte = |name: &str| -> Result<Option<u8>> {
+            match settings.optional_integer(name).map(u8::try_from) {
+                None => Ok(None),
+                Some(Ok(byte)) => Ok(Some(byte)),
+                // The conversion's error says no more than that it is out of
+                // range.
+                Some(Err(_)) => Err(protocol_error(format!("{name} is outside 0 to 255"))),
+            }
         };
-        let id = u32::try_from(settings.integer("id")).unwrap_or(0);
+        let id = settings.integer("id");
+        let Ok(id) = u32::try_from(id) else {
+            return Err(protocol_error(format!("id {id} is out of range")));
+        };
         let unpaced = Pacing::default();
         let pacing = Pacing {
-            block_size: byte("block_size").unwrap_or(unpaced.block_size),
-            separation: byte("separation").unwrap_or(unpaced.separation),
+            block_size: byte("block_size")?.unwrap_or(unpaced.block_size),
+            separation: byte("separation")?.unwrap_or(unpaced.separation),
             escape: settings
                 .optional_boolean("escape")
                 .unwrap_or(unpaced.escape),
         };
-        Self::new(Arc::clone(&bus), bus, id).paced(pacing)
+        Ok(Self::on_node(bus, id).paced(pacing))
     }
 }
