@@ -384,15 +384,15 @@ mod tests {
 
     #[test]
     fn iso_tp_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
+        use xcore::settings::{Given, given};
         let declared = IsoTpTransport::SETTINGS;
-        assert!(declared.problems().is_empty(), "{:?}", declared.problems());
+        declared.assert_sound();
 
         let given = [
             ("id".to_string(), Given::Integer(0x7e0)),
             ("block_size".to_string(), Given::Integer(8)),
             ("escape".to_string(), Given::Boolean(true)),
-            ("timeout".to_string(), Given::Text("250ms".to_string())),
+            given("timeout", "250ms"),
         ];
         let read = declared.read(Applies::Send, &given).expect("read");
         let tester = IsoTpTransport::on(can_bus::simulated("can0"), &read);
