@@ -8,7 +8,7 @@
 //! frame is; the rest of the byte, and sometimes the next, says how long or
 //! how far along.
 
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 
 /// The largest payload the twelve-bit length of a first frame can name.
 pub const CLASSIC_CEILING: usize = 4095;
@@ -26,6 +26,9 @@ pub const ESCAPE_DATA: usize = 2;
 
 /// A consecutive frame carries this many payload bytes beside its one PCI byte.
 pub const CONSECUTIVE_DATA: usize = 7;
+
+/// What one classical CAN frame carries, and so the room a frame is built in.
+const CAN_FRAME: usize = 8;
 
 /// What the low nibble of a flow-control frame says about carrying on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +51,15 @@ impl FlowStatus {
             Self::Overflow => 2,
         }
     }
+}
 
-    /// The status a low nibble names.
-    ///
+/// The status a low nibble names.
+impl TryFrom<u8> for FlowStatus {
+    type Error = TransportError;
+
     /// # Errors
     /// A nibble outside the three ISO 15765-2 defines.
-    pub fn from_nibble(nibble: u8) -> Result<Self> {
+    fn try_from(nibble: u8) -> Result<Self> {
         match nibble {
             0 => Ok(Self::Continue),
             1 => Ok(Self::Wait),
@@ -85,13 +91,13 @@ pub enum Pci {
 /// # Errors
 /// A payload over [`SINGLE_MAX`], which does not fit one frame.
 pub fn single(payload: &[u8]) -> Result<Vec<u8>> {
-    if payload.len() > SINGLE_MAX {
-        return Err(protocol_error("a single frame carries at most seven bytes"));
-    }
-    let mut frame = Vec::with_capacity(1 + payload.len());
     // High nibble 0, low nibble the length.
-    let len = u8::try_from(payload.len()).unwrap_or(0);
-    frame.push(len);
+    let length = u8::try_from(payload.len())
+        .ok()
+        .filter(|length| usize::from(*length) <= SINGLE_MAX)
+        .ok_or_else(|| protocol_error("a single frame carries at most seven bytes"))?;
+    let mut frame = Vec::with_capacity(CAN_FRAME);
+    frame.push(length);
     frame.extend_from_slice(payload);
     Ok(frame)
 }
@@ -104,25 +110,32 @@ pub fn single(payload: &[u8]) -> Result<Vec<u8>> {
 /// the ceiling is refused before a frame is built.
 ///
 /// # Errors
-/// A payload short enough for a single frame, or one over the ceiling with no
-/// escape allowed.
+/// A payload short enough for a single frame, one over the ceiling with no
+/// escape allowed, or one past the four bytes the escape's length holds.
 pub fn first(total: usize, opening: &[u8], escape: bool) -> Result<Vec<u8>> {
     if total <= SINGLE_MAX {
         return Err(protocol_error("a payload that fits a single frame"));
     }
-    let mut frame = Vec::with_capacity(2 + opening.len());
-    if total <= CLASSIC_CEILING {
-        let high = 0x10 | u8::try_from(total >> 8).unwrap_or(0);
-        frame.push(high);
-        frame.push(u8::try_from(total & 0xff).unwrap_or(0));
-    } else if escape {
-        frame.push(0x10);
-        frame.push(0x00);
-        frame.extend_from_slice(&u32::try_from(total).unwrap_or(u32::MAX).to_be_bytes());
-    } else {
-        return Err(protocol_error(
-            "a payload over 4095 bytes without the length escape",
-        ));
+    let mut frame = Vec::with_capacity(CAN_FRAME);
+    match u16::try_from(total) {
+        // High nibble 1, then the twelve-bit length.
+        Ok(short) if usize::from(short) <= CLASSIC_CEILING => {
+            frame.extend_from_slice(&(0x1000 | short).to_be_bytes());
+        }
+        _ if escape => {
+            let Ok(long) = u32::try_from(total) else {
+                return Err(protocol_error(format!(
+                    "a payload of {total} bytes, past the four bytes of the length escape"
+                )));
+            };
+            frame.extend_from_slice(&[0x10, 0x00]);
+            frame.extend_from_slice(&long.to_be_bytes());
+        }
+        _ => {
+            return Err(protocol_error(
+                "a payload over 4095 bytes without the length escape",
+            ));
+        }
     }
     frame.extend_from_slice(opening);
     Ok(frame)
@@ -138,7 +151,7 @@ pub fn consecutive(index: u8, chunk: &[u8]) -> Result<Vec<u8>> {
             "a consecutive frame carries at most seven bytes",
         ));
     }
-    let mut frame = Vec::with_capacity(1 + chunk.len());
+    let mut frame = Vec::with_capacity(CAN_FRAME);
     // High nibble 2, low nibble the sequence number, wrapping at sixteen.
     frame.push(0x20 | (index & 0x0f));
     frame.extend_from_slice(chunk);
@@ -157,59 +170,70 @@ pub fn flow(status: FlowStatus, block_size: u8, separation: u8) -> Vec<u8> {
 /// A frame too short for its own kind, a PCI type outside the four, or a
 /// single or first length that overruns the bytes present.
 pub fn parse(bytes: &[u8]) -> Result<Pci> {
-    let first = *bytes
-        .first()
+    let (&first, rest) = bytes
+        .split_first()
         .ok_or_else(|| protocol_error("an empty CAN frame is no ISO-TP frame"))?;
     match first >> 4 {
-        0 => parse_single(first, bytes),
-        1 => parse_first(first, bytes),
+        0 => parse_single(first, rest),
+        1 => parse_first(first, rest),
         2 => Ok(Pci::Consecutive {
             index: first & 0x0f,
-            data: bytes[1..].to_vec(),
+            data: rest.to_vec(),
         }),
-        3 => parse_flow(first, bytes),
+        3 => parse_flow(first, rest),
         other => Err(protocol_error(format!("a PCI type of {other}"))),
     }
 }
 
-fn parse_single(first: u8, bytes: &[u8]) -> Result<Pci> {
-    let length = usize::from(first & 0x0f);
-    if length + 1 > bytes.len() {
-        return Err(protocol_error("a single frame shorter than its length"));
-    }
+/// A single frame: `rest` is what follows its PCI byte, `first`.
+fn parse_single(first: u8, rest: &[u8]) -> Result<Pci> {
+    let data = rest
+        .get(..usize::from(first & 0x0f))
+        .ok_or_else(|| protocol_error("a single frame shorter than its length"))?;
     Ok(Pci::Single {
-        data: bytes[1..=length].to_vec(),
+        data: data.to_vec(),
     })
 }
 
-fn parse_first(first: u8, bytes: &[u8]) -> Result<Pci> {
-    let short = (usize::from(first & 0x0f) << 8) | usize::from(*bytes.get(1).unwrap_or(&0));
-    if short == 0 {
-        // The 32-bit escape: four length bytes, then the opening data.
-        let raw = bytes
-            .get(2..6)
-            .ok_or_else(|| protocol_error("a first frame that promises an escape but is short"))?;
-        let length = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+/// A first frame: the length's low byte and the opening data follow its
+/// PCI byte, `first`, in `rest`.
+fn parse_first(first: u8, rest: &[u8]) -> Result<Pci> {
+    let (&low, rest) = rest
+        .split_first()
+        .ok_or_else(|| protocol_error("a first frame with no length"))?;
+    let short = usize::from(u16::from_be_bytes([first & 0x0f, low]));
+    if short != 0 {
         return Ok(Pci::First {
-            length,
-            data: bytes[6..].to_vec(),
+            length: short,
+            data: rest.to_vec(),
         });
     }
+    // The 32-bit escape: four length bytes, then the opening data.
+    let (long, data) = rest
+        .split_first_chunk()
+        .ok_or_else(|| protocol_error("a first frame that promises an escape but is short"))?;
+    let Ok(length) = usize::try_from(u32::from_be_bytes(*long)) else {
+        return Err(protocol_error(
+            "a first frame whose length this machine cannot address",
+        ));
+    };
     Ok(Pci::First {
-        length: short,
-        data: bytes.get(2..).unwrap_or(&[]).to_vec(),
+        length,
+        data: data.to_vec(),
     })
 }
 
-fn parse_flow(first: u8, bytes: &[u8]) -> Result<Pci> {
-    let block_size = *bytes
-        .get(1)
+/// A flow-control frame: its block size and separation time follow its PCI
+/// byte, `first`, in `rest`.
+fn parse_flow(first: u8, rest: &[u8]) -> Result<Pci> {
+    let (&block_size, rest) = rest
+        .split_first()
         .ok_or_else(|| protocol_error("a flow-control frame with no block size"))?;
-    let separation = *bytes
-        .get(2)
+    let &separation = rest
+        .first()
         .ok_or_else(|| protocol_error("a flow-control frame with no separation time"))?;
     Ok(Pci::Flow {
-        status: FlowStatus::from_nibble(first & 0x0f)?,
+        status: FlowStatus::try_from(first & 0x0f)?,
         block_size,
         separation,
     })
@@ -235,8 +259,7 @@ mod tests {
     #[test]
     fn a_first_frame_names_its_length_short_and_escaped() {
         let short = first(100, &[0xaa; FIRST_DATA], false).expect("first");
-        assert_eq!(short[0], 0x10);
-        assert_eq!(short[1], 100);
+        assert!(short.starts_with(&[0x10, 100]), "{short:02x?}");
         assert_eq!(
             parse(&short).expect("pci"),
             Pci::First {
@@ -245,7 +268,7 @@ mod tests {
             }
         );
         let escaped = first(70_000, &[0xbb; FIRST_DATA], true).expect("escape");
-        assert_eq!(&escaped[0..2], &[0x10, 0x00]);
+        assert!(escaped.starts_with(&[0x10, 0x00]), "{escaped:02x?}");
         assert_eq!(
             parse(&escaped).expect("pci"),
             Pci::First {
@@ -260,7 +283,7 @@ mod tests {
     #[test]
     fn consecutive_and_flow_frames_round_trip() {
         let cf = consecutive(0x13, &[9, 9]).expect("cf");
-        assert_eq!(cf[0], 0x23, "the sequence wraps into four bits");
+        assert_eq!(cf.first(), Some(&0x23), "the sequence wraps into four bits");
         assert_eq!(
             parse(&cf).expect("pci"),
             Pci::Consecutive {
@@ -285,6 +308,7 @@ mod tests {
         assert!(parse(&[0x40]).is_err(), "type four does not exist");
         assert!(parse(&[]).is_err(), "an empty frame is nothing");
         assert!(parse(&[0x07, 1, 2]).is_err(), "a single frame that lies");
-        assert!(FlowStatus::from_nibble(9).is_err(), "no such flow status");
+        assert!(parse(&[0x11]).is_err(), "a first frame with no length byte");
+        assert!(FlowStatus::try_from(9).is_err(), "no such flow status");
     }
 }
