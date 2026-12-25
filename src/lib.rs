@@ -64,7 +64,7 @@ pub use declaration::{DEFAULT_TIMEOUT, ECU_ID, TESTER_ID};
 #[cfg(feature = "default")]
 use net::{Target, ceiling};
 #[cfg(feature = "default")]
-use transport::error::{Result, protocol_error};
+use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::standing::Standing;
 #[cfg(feature = "default")]
@@ -317,7 +317,9 @@ impl IsoTpTransport {
                 return Ok(frame.data);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(protocol_error("no ISO-TP frame before the deadline"));
+                return Err(TransportError::retryable(
+                    "no ISO-TP frame before the deadline",
+                ));
             }
             // An in-process bus answers at once when it is empty; let the
             // peer's thread have the core rather than spin on it.
@@ -347,7 +349,7 @@ impl Transport for IsoTpTransport {
     /// One message, whole. Acceptance is at-most-once here: ISO-TP
     /// acknowledges no message it completed ([`AT_MOST_ONCE`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
-        let taken = self.collect()?;
+        let taken = transport::turned::frame(self.collect())?;
         Ok(vec![
             Arrived::whole(
                 taken.origin_uri,
