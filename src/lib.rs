@@ -317,9 +317,9 @@ impl IsoTpTransport {
                 return Ok(frame.data);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(TransportError::retryable(
+                return Err(transport::turned::ran_out(TransportError::retryable(
                     "no ISO-TP frame before the deadline",
-                ));
+                )));
             }
             // An in-process bus answers at once when it is empty; let the
             // peer's thread have the core rather than spin on it.
@@ -362,6 +362,12 @@ impl Transport for IsoTpTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one ISO-TP message is segmented from its whole length")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole(
+            "a message is put together from its frames before it is handed over",
+        )
     }
 
     fn send_from(&self, _target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
